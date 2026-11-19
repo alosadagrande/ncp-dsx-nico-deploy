@@ -28,6 +28,15 @@ nico-api:
       # ASN del fabric para los route-targets EVPN (verificado: el csl usa 32325, no 11414)
       datacenter_asn = 32325
 
+      # Tenant address space (top-level key: it must stay before the first [table]).
+      # FNN installs a blackhole route for each of these prefixes in every tenant
+      # VPC VRF (administrative distance 250), so a VPC only reaches its own
+      # prefixes. Without it, VPCs reach each other by hairpinning through the
+      # CSL OOB VRF once that VRF imports their route targets (OSAC-7351 lab).
+      # List only tenant ranges: never the admin (10.180.64.0/24) or OOB/underlay
+      # (172.16.x) networks.
+      site_fabric_prefixes = ["10.180.65.0/24", "10.181.0.0/24"]
+
       [site_explorer]
       run_interval = "30s"
       dpu_policy = "manage"
@@ -123,3 +132,18 @@ nico-api:
       [fnn.routing_profiles.EXTERNAL]
       internal = true
       route_target_imports = [ { asn = 32325, vni = 245001 } ]
+      # Return path for every tenant VPC. Each VPC exports its routes with its
+      # own RT 32325:<vpc VNI>, which the CSL OOB VRF would otherwise need to
+      # import one by one. Tagging all exports with one common RT lets the CSLs
+      # import a single RT once (32325:299999) for every current and future
+      # tenant VPC. The value is only a BGP tag, chosen outside the vpc-vni pool
+      # and different from the OOB RT. No tenant profile may import it.
+      route_targets_on_exports = [ { asn = 32325, vni = 299999 } ]
+
+      # Stateful NSGs. The chart's base config sets this to false; this site
+      # config overrides it. Safe only when every DPU runs HBN >= 2.3 (both
+      # NVL72 DPUs run DOCA HBN 3.2.3). Needed for an exact translation of
+      # stateful OSAC SecurityGroups to NICo NSGs.
+      [network_security_group]
+      stateful_acls_enabled = true
+      max_network_security_group_size = 200
