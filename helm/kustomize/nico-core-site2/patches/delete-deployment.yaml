@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Red Hat, Inc. All rights reserved.
+#
+# Delete patch: removes the matched resource from the rendered output.
+# The metadata.name is a placeholder — the actual targets are selected by
+# the regex in kustomization.yaml.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: delete-patch-placeholder
+$patch: delete

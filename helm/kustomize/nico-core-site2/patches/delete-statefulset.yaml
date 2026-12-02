@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Red Hat, Inc. All rights reserved.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: delete-patch-placeholder
+$patch: delete

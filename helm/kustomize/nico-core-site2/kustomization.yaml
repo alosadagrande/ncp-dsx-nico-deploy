@@ -3,14 +3,28 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
 # Post-renderer patches for the SITE 2 Core (nico-api only, namespace
-# nico-site2 — see Makefile2). COPIES of the namespace-agnostic Deployment
-# patches from ../nico-core/patches/ (kustomize rejects patch paths outside
-# its own root, so they cannot be shared by path): the DB credentials
+# nico-site2 — see Makefile2).
+#
+# VENDOR VERSION NOTE: validated against helm/vendor/infra-controller @
+# v2.4.0-pr (42afd77) — the commit recorded by deploy/nvl72 and the version
+# site 1 is deployed with. In v2.4.0-pr the umbrella chart declares seven
+# core subcharts as MANDATORY ("no condition"), so the `enabled: false`
+# entries in helm/values/nico-core-site2.yaml have no effect on them and the
+# unwanted workloads are removed HERE instead, with strategic-merge
+# $patch: delete entries matched by name regex.
+#
+# None of the deleted resources is a helm hook (verified: the only hook is
+# the nico-system-nico-database-config ConfigMap, which belongs to nico-api
+# and is kept), so the post-renderer sees and can delete all of them.
+resources:
+  - all.yaml
+
+# --- keep nico-api working: same Deployment patches as the default site ---
+# COPIES of the namespace-agnostic patches from ../nico-core/patches/
+# (kustomize rejects patch paths outside its own root). The DB credentials
 # secret keeps the same name (nico-site-pg-pguser-nico) because
 # `make -f Makefile2 site2-ns` copies it into nico-site2.
 # Keep the copies in sync with ../nico-core/patches/.
-resources:
-  - all.yaml
 
 patches:
   # Core API deployment: fix Crunchy secret key (user not username)
@@ -31,9 +45,57 @@ patches:
       kind: Deployment
       name: nico-api
 
+  # --- strip the mandatory (v2.4.0-pr) subcharts site 2 does not need ---
+  # Site 2 has no hardware: DHCP/DNS/PXE/console/bmc-proxy/hardware-health
+  # are dead weight (and ssh-console-rs cannot even start — it needs the
+  # ssh-host-key secret that only exists in nico-system). The name regex
+  # matches every resource of those subcharts and none of nico-api's
+  # (nico-api, nico-api-migrate, nico-system-nico-database-config,
+  # nico-web-api-hostname, vault-cluster-info are all safe).
+
+  - path: patches/delete-deployment.yaml
+    target:
+      kind: Deployment
+      name: "^nico-(dhcp|dns|pxe|ssh-console-rs|bmc-proxy|hardware-health).*"
+
+  - path: patches/delete-statefulset.yaml
+    target:
+      kind: StatefulSet
+      name: "^nico-(dhcp|dns|pxe|ssh-console-rs|bmc-proxy|hardware-health).*"
+
+  - path: patches/delete-service.yaml
+    target:
+      kind: Service
+      name: "^nico-(dhcp|dns|pxe|ssh-console-rs|bmc-proxy|hardware-health).*"
+
+  - path: patches/delete-certificate.yaml
+    target:
+      kind: Certificate
+      name: "^nico-(dhcp|dns|pxe|ssh-console-rs|bmc-proxy|hardware-health).*"
+
+  - path: patches/delete-role.yaml
+    target:
+      kind: Role
+      name: "^nico-(dhcp|dns|pxe|ssh-console-rs|bmc-proxy|hardware-health).*"
+
+  - path: patches/delete-rolebinding.yaml
+    target:
+      kind: RoleBinding
+      name: "^nico-(dhcp|dns|pxe|ssh-console-rs|bmc-proxy|hardware-health).*"
+
+  - path: patches/delete-serviceaccount.yaml
+    target:
+      kind: ServiceAccount
+      name: "^nico-(dhcp|dns|pxe|ssh-console-rs|bmc-proxy|hardware-health).*"
+
+  - path: patches/delete-configmap.yaml
+    target:
+      kind: ConfigMap
+      name: "^nico-(dhcp|dns|pxe|ssh-console-rs|bmc-proxy|hardware-health).*"
+
 # Intentionally NOT included from ../nico-core:
-#   - remove-flow-namespace: nico-flow is disabled for site 2, so the
-#     nico-system Namespace resource is not rendered at all.
+#   - remove-flow-namespace: nico-flow is not a dependency of the v2.4.0-pr
+#     umbrella chart, so no Namespace resource is rendered at all.
 #   - fix-core-migration / fix-core-secret-keys: they target the
 #     nico-api-migrate Job, which is a helm hook (helm.sh/hook:
 #     pre-install,pre-upgrade). Hook manifests bypass the kustomize

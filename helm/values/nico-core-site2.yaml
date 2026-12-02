@@ -4,12 +4,20 @@
 # Values for SITE 2 — minimal Core (nico-api only) in namespace nico-site2.
 #
 # Layered over helm/values/nico-core.yaml by `make -f Makefile2 site2-core`.
+# Validated against helm/vendor/infra-controller @ v2.4.0-pr (42afd77) — the
+# commit recorded by deploy/nvl72 and the version site 1 runs.
 #
 # Differences from the default site (helm/values/nico-core.yaml +
 # nico-core-site.yaml):
 #   - Only nico-api is deployed. Site 2 has no hardware attached: the
-#     VPC/VpcPrefix path only needs the Core gRPC API, so DHCP/DNS/PXE/
-#     unbound/ssh-console/bmc-proxy/hardware-health/flow are disabled.
+#     VPC/VpcPrefix path only needs the Core gRPC API. In v2.4.0-pr the
+#     umbrella chart declares seven core subcharts MANDATORY (no condition),
+#     so the `enabled: false` entries below do not disable them — they are
+#     stripped by $patch: delete entries in helm/kustomize/nico-core-site2/
+#     (validated: the delete targets match no helm-hook resources). The
+#     enabled: false entries are kept for the OPTIONAL charts (unbound,
+#     nico-machine-a-tron, nico-dsx-exchange-consumer, nico-ntp), which DO
+#     have conditions in v2.4.0-pr, and for forward compatibility.
 #   - No MetalLB VIP: nico-api.externalService is disabled and the
 #     site-agent reaches the Core via its ClusterIP.
 #   - No boot-artifact sidecars: nothing PXE-boots at this site.
