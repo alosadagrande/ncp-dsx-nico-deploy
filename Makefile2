@@ -1,0 +1,330 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Red Hat, Inc. All rights reserved.
+#
+# Makefile2 — additional NICo site in the same cluster (multi-site testing).
+#
+# Deploys a SECOND site alongside the default one, sharing everything that
+# is site-agnostic and dedicating everything that is site-local:
+#
+#   SHARED (untouched)                     DEDICATED to site 2
+#   ------------------------------------   ------------------------------------
+#   Cloud plane (nico-rest, Temporal,      Namespace nico-site2
+#   Keycloak, cloud PG)                    Core: nico-api only (no hardware:
+#   Site infra in nico-system              no DHCP/DNS/PXE/unbound/console)
+#   (Vault, nico-site-pg instance)         Database nico_site2 on the shared
+#   cert-manager ClusterIssuers            nico-site-pg PostgresCluster
+#   Temporal namespace (site UUID)         site-agent release + registration
+#                                         (auto-created at registration)
+#
+# The site-2 site-agent connects to its own Core (nico-api.nico-site2) and
+# subscribes to its own Temporal namespace (the site UUID), so VPC/VpcPrefix
+# created against site 2 never leak into site 1 and vice versa.
+#
+# Usage (from the repo root):
+#   make -f Makefile2 deploy-site2          # everything, in order
+#   make -f Makefile2 site2-db              # individual steps (idempotent)
+#   make -f Makefile2 site2-ns
+#   make -f Makefile2 site2-core
+#   make -f Makefile2 site2-register
+#   make -f Makefile2 site2-agent
+#   make -f Makefile2 status-site2
+#   make -f Makefile2 undeploy-site2
+#
+# Prerequisites: a working single-site deployment from the main Makefile
+# (`make deploy-all-cloud` + `make deploy-all-site`) and a logged-in `oc`.
+#
+# Testing VPC/VpcPrefix on site 2 afterwards (IPBlocks are per-site):
+#   1. Create an IPBlock with siteId = <site-2 UUID>
+#   2. Create a VPC with that siteId
+#   3. Create a VpcPrefix referencing the VPC and the IPBlock
+
+SHELL := /bin/bash
+
+.PHONY: site2-db site2-ns site2-core site2-register site2-agent
+.PHONY: deploy-site2 status-site2 undeploy-site2 site2-db-rm
+
+# Upstream source repo (git submodule, read-only) — same as the main Makefile.
+UPSTREAM ?= helm/vendor/infra-controller
+
+# Upstream chart paths
+NICO_CORE_CHART := $(UPSTREAM)/helm
+NICO_SITE_AGENT_CHART := $(UPSTREAM)/helm/rest/nico-rest-site-agent
+
+# Cluster ingress domain (auto-detected from OpenShift)
+CLUSTER_DOMAIN ?= $(shell oc get ingresses.config.openshift.io cluster -o jsonpath='{.spec.domain}' 2>/dev/null)
+
+# Keycloak and REST API URLs
+KC_URL  := https://keycloak-rhbk-operator.$(CLUSTER_DOMAIN)
+API_URL := https://nico-rest-api-nico-rest.$(CLUSTER_DOMAIN)
+
+# Kustomize post-renderer (same plugin as the main Makefile)
+POST_RENDERER_DIR := $(CURDIR)/helm/plugins/kustomize-post-renderer
+POST_RENDERER := kustomize-post-renderer
+export PATH := $(POST_RENDERER_DIR):$(PATH)
+SITE2_KUSTOMIZE := $(CURDIR)/helm/kustomize/nico-core-site2
+
+# Site-2 identity. SITE2_NAME is registered with the NICo REST API;
+# SITE2_NS is the namespace its Core and site-agent run in; SITE2_DB is
+# its database on the shared nico-site-pg PostgresCluster (owned by the
+# existing PGO user `nico` — same credentials, copied into SITE2_NS under
+# the same secret name so the shared kustomize patches apply unchanged).
+SITE2_NAME          ?= site2
+SITE2_DESCRIPTION   ?= Second site (Makefile2)
+SITE2_NS            ?= nico-site2
+SITE2_DB            ?= nico_site2
+SITE2_CORE_RELEASE  ?= nico-core-site2
+SITE2_AGENT_RELEASE ?= nico-rest-site-agent-site2
+
+# Where site2-register stores the site UUID so site2-agent and later
+# re-registrations can find it (git-ignored; safe to delete — the site
+# list can always be recovered from the REST API).
+SITE2_ID_FILE := .site2-id
+
+# =============================================================================
+# Individual steps (all idempotent)
+# =============================================================================
+
+# Add SITE2_DB to the shared PostgresCluster's PGO user `nico` (merge patch
+# built from the live object, so re-runs and PGO-side changes are safe) and
+# create the extensions the Core migrations need (databaseInitSQL only runs
+# at cluster creation, so it does not cover databases added later).
+site2-db: ## Add the site-2 database + extensions to the shared nico-site-pg
+	@_CUR=$$(oc get postgrescluster nico-site-pg -n nico-system -o json) && \
+	if echo "$$_CUR" | jq -e --arg db "$(SITE2_DB)" \
+		'[.spec.users[] | select(.name == "nico") | (.databases // []) | index($$db)] | any' \
+		>/dev/null 2>&1; then \
+		echo "Database $(SITE2_DB) already present on nico-site-pg"; \
+	else \
+		echo "Adding database $(SITE2_DB) to PGO user nico..." && \
+		_PATCH=$$(echo "$$_CUR" | jq -c --arg db "$(SITE2_DB)" \
+			'.spec.users |= map(if .name == "nico" then .databases += [$$db] else . end) | {spec: {users: .spec.users}}') && \
+		oc patch postgrescluster nico-site-pg -n nico-system --type merge -p "$$_PATCH"; \
+	fi && \
+	echo "Waiting for database $(SITE2_DB) to accept connections..." && \
+	_POD=$$(oc get pods -n nico-system -l postgres-operator.crunchydata.com/role=master \
+		--no-headers -o custom-columns=NAME:.metadata.name | head -1) && \
+	_PASS=$$(oc get secret nico-site-pg-pguser-nico -n nico-system \
+		-o jsonpath='{.data.password}' | base64 -d) && \
+	until oc exec $$_POD -n nico-system -c database -- env PGPASSWORD="$$_PASS" \
+		psql -U nico -d $(SITE2_DB) -h 127.0.0.1 -tAc "SELECT 1" >/dev/null 2>&1; do \
+		echo "  ... not ready yet"; sleep 5; \
+	done && \
+	echo "Creating extensions in $(SITE2_DB)..." && \
+	oc exec $$_POD -n nico-system -c database -- env PGPASSWORD="$$_PASS" \
+		psql -U nico -d $(SITE2_DB) -h 127.0.0.1 -c \
+		'CREATE EXTENSION IF NOT EXISTS "uuid-ossp"; CREATE EXTENSION IF NOT EXISTS "pg_trgm"; CREATE EXTENSION IF NOT EXISTS "btree_gin";' && \
+	echo "✓ $(SITE2_DB) ready"
+
+# Create SITE2_NS and copy the shared credentials into it:
+#   - nico-site-pg-pguser-nico: DB credentials (same PGO user owns both
+#     databases; same secret name so the kustomize patches apply unchanged)
+#   - nico-vault-approle-tokens / vault-unseal-secret: Vault access
+#     (AppRole auth is namespace-agnostic; Vault itself stays in nico-system)
+# Re-run after a PGO/Vault credential rotation to refresh the copies.
+site2-ns: ## Create $(SITE2_NS) and copy the shared Vault/PG credentials into it
+	@oc create namespace $(SITE2_NS) --dry-run=client -o yaml | oc apply -f - && \
+	for sec in nico-site-pg-pguser-nico nico-vault-approle-tokens vault-unseal-secret; do \
+		echo "Copying secret $$sec -> $(SITE2_NS)"; \
+		oc get secret $$sec -n nico-system -o json | \
+			jq 'del(.metadata.uid, .metadata.resourceVersion, .metadata.creationTimestamp, .metadata.managedFields, .metadata.ownerReferences) | .metadata.namespace = "$(SITE2_NS)"' | \
+			oc apply -f -; \
+	done && \
+	echo "✓ $(SITE2_NS) ready"
+
+# Deploy the site-2 Core: nico-api only (see helm/values/nico-core-site2.yaml).
+# The vendor patch fixes the migration Job template (DATASTORE_USER key) —
+# hook manifests bypass the kustomize post-renderer, so the fix must live
+# in the vendored chart. Applied locally (without `git submodule update`,
+# which the main Makefile's patch-vendor runs and which can fail when the
+# submodule working tree sits at a different commit than the gitlink).
+site2-core: site2-db site2-ns ## Deploy the site-2 Core (nico-api only) into $(SITE2_NS)
+	@cd $(UPSTREAM) && \
+	if git apply --reverse --check $(CURDIR)/patches/vendor/infra-controller.patch >/dev/null 2>&1; then \
+		echo "Vendor patch already applied"; \
+	elif git apply --check $(CURDIR)/patches/vendor/infra-controller.patch >/dev/null 2>&1; then \
+		git apply $(CURDIR)/patches/vendor/infra-controller.patch && echo "Vendor patch applied"; \
+	else \
+		echo "ERROR: patches/vendor/infra-controller.patch does not apply to the checked-out $(UPSTREAM) commit." >&2; \
+		exit 1; \
+	fi
+	@# extraDnsNames[0]: legacy DPU agent compatibility (issue #2823).
+	@# extraDnsNames[1]: passthrough route hostname for nico-admin-cli.
+	helm upgrade --install -n $(SITE2_NS) $(SITE2_CORE_RELEASE) \
+		$(NICO_CORE_CHART) --wait --timeout 10m \
+		-f helm/values/nico-core.yaml -f helm/values/nico-core-site2.yaml \
+		--set 'nico-api.certificate.extraDnsNames[0]=carbide-api.forge' \
+		--set 'nico-api.certificate.extraDnsNames[1]=nico-api-grpc-$(SITE2_NS).$(CLUSTER_DOMAIN)' \
+		--post-renderer $(POST_RENDERER) --post-renderer-args $(SITE2_KUSTOMIZE)
+	@# Passthrough route for nico-admin-cli gRPC access (HTTP/2 requires
+	@# passthrough — edge/reencrypt downgrades to HTTP/1.1).
+	@oc get route nico-api-grpc -n $(SITE2_NS) >/dev/null 2>&1 || \
+		oc create route passthrough nico-api-grpc --service=nico-api --port=grpc -n $(SITE2_NS)
+	@echo "✓ Site-2 Core ready (route: https://nico-api-grpc-$(SITE2_NS).$(CLUSTER_DOMAIN))"
+
+# Register SITE2_NAME with the NICo REST API. Creating a site also:
+#   - creates the Site CR (site-<uuid>) in nico-rest via site-manager
+#   - registers the per-site Temporal namespace named after the site UUID
+# The registration OTP comes from the POST response on first registration,
+# or from the Site CR status on later runs (cloud-worker rotates it daily).
+# The bootstrap secret lands in SITE2_NS so it cannot clobber site 1's.
+site2-register: ## Register the site with the NICo REST API and create the bootstrap secret
+	@echo "=== Acquiring service-account token ===" && \
+	_ADMIN_USER=$$(oc get secret keycloak-admin-secret -n rhbk-operator \
+		-o jsonpath='{.data.username}' | base64 -d) && \
+	_ADMIN_PASS=$$(oc get secret keycloak-admin-secret -n rhbk-operator \
+		-o jsonpath='{.data.password}' | base64 -d) && \
+	_ADMIN_TOKEN=$$(curl -sk -X POST "$(KC_URL)/realms/master/protocol/openid-connect/token" \
+		-d grant_type=password -d client_id=admin-cli \
+		-d "username=$$_ADMIN_USER" -d "password=$$_ADMIN_PASS" | jq -r .access_token) && \
+	_CLIENT_UUID=$$(curl -sk -H "Authorization: Bearer $$_ADMIN_TOKEN" \
+		"$(KC_URL)/admin/realms/nico/clients?clientId=ncx-service" | jq -r '.[0].id') && \
+	_CLIENT_SECRET=$$(curl -sk -H "Authorization: Bearer $$_ADMIN_TOKEN" \
+		"$(KC_URL)/admin/realms/nico/clients/$$_CLIENT_UUID" | jq -r .secret) && \
+	TOKEN=$$(curl -sk -X POST "$(KC_URL)/realms/nico/protocol/openid-connect/token" \
+		--data-urlencode "grant_type=client_credentials" \
+		--data-urlencode "client_id=ncx-service" \
+		--data-urlencode "client_secret=$$_CLIENT_SECRET" \
+		| jq -r .access_token) && \
+	{ [ -n "$$TOKEN" ] && [ "$$TOKEN" != null ] || { echo "ERROR: failed to acquire token"; exit 1; }; } && \
+	_SITE_ID_VAL=""; \
+	if [ -f $(SITE2_ID_FILE) ]; then \
+		_SITE_ID_VAL=$$(cat $(SITE2_ID_FILE)); \
+	fi && \
+	if [ -z "$$_SITE_ID_VAL" ]; then \
+		_SITES=$$(curl -sk -H "Authorization: Bearer $$TOKEN" "$(API_URL)/v2/org/ncx/nico/site") && \
+		_SITE_ID_VAL=$$(echo "$$_SITES" | jq -r --arg n "$(SITE2_NAME)" \
+			'[.[] | select(.name == $$n) | .id][0] // empty'); \
+	fi && \
+	if [ -n "$$_SITE_ID_VAL" ]; then \
+		echo "=== Site $(SITE2_NAME) already registered ($$_SITE_ID_VAL) ===" && \
+		OTP=$$(oc get site "site-$$_SITE_ID_VAL" -n nico-rest \
+			-o jsonpath='{.status.otp.passcode}'); \
+	else \
+		echo "=== Creating site: $(SITE2_NAME) ===" && \
+		SITE_JSON=$$(curl -sk -X POST -H "Authorization: Bearer $$TOKEN" \
+			-H "Content-Type: application/json" \
+			-d '{"name":"$(SITE2_NAME)","description":"$(SITE2_DESCRIPTION)"}' \
+			"$(API_URL)/v2/org/ncx/nico/site") && \
+		_SITE_ID_VAL=$$(echo "$$SITE_JSON" | python3 -c "import json,sys; print(json.load(sys.stdin)['id'])") && \
+		OTP=$$(echo "$$SITE_JSON" | python3 -c "import json,sys; print(json.load(sys.stdin)['registrationToken'])"); \
+	fi && \
+	{ [ -n "$$_SITE_ID_VAL" ] && [ "$$_SITE_ID_VAL" != null ] || { echo "ERROR: failed to resolve site ID"; exit 1; }; } && \
+	echo "Site ID: $$_SITE_ID_VAL" && \
+	echo "$$_SITE_ID_VAL" > $(SITE2_ID_FILE) && \
+	oc create namespace $(SITE2_NS) --dry-run=client -o yaml | oc apply -f - && \
+	CA_CERT=$$(oc get secret nico-root-ca-secret -n cert-manager \
+		-o jsonpath='{.data.ca\.crt}' | base64 -d) && \
+	oc delete secret site-registration -n $(SITE2_NS) 2>/dev/null || true; \
+	oc create secret generic site-registration \
+		-n $(SITE2_NS) \
+		--from-literal=site-uuid="$$_SITE_ID_VAL" \
+		--from-literal=otp="$$OTP" \
+		--from-literal=creds-url=https://nico-rest-site-manager.nico-rest:8100/v1/sitecreds \
+		--from-literal=cacert="$$CA_CERT" && \
+	echo "✓ Site registered and bootstrap secret created in $(SITE2_NS)"
+
+# Deploy the site-2 site-agent. Pointed at THIS site's Core
+# (nico-api.$(SITE2_NS)) and, through site-registration, at this site's
+# Temporal namespace. The SPIFFE URI keeps the form nico-api expects
+# (identifier "elektra-site-agent" after stripping /$(SITE2_NS)/sa/) —
+# Core 2 accepts base paths from its own deploy namespace.
+site2-agent: ## Deploy the site-2 site-agent into $(SITE2_NS)
+	@if [ -f $(SITE2_ID_FILE) ]; then \
+		SITE_ID_VAL=$$(cat $(SITE2_ID_FILE)); \
+	else \
+		echo "ERROR: no site ID — run 'make -f Makefile2 site2-register' first"; exit 1; \
+	fi && \
+	helm upgrade --install -n $(SITE2_NS) $(SITE2_AGENT_RELEASE) \
+		$(NICO_SITE_AGENT_CHART) --wait --timeout 5m \
+		-f helm/values/nico-rest-site-agent.yaml \
+		--set envConfig.CLUSTER_ID="$$SITE_ID_VAL" \
+		--set envConfig.TEMPORAL_SUBSCRIBE_NAMESPACE="$$SITE_ID_VAL" \
+		--set envConfig.CORE_GRPC_ADDRESS="nico-api.$(SITE2_NS).svc.cluster.local:1079" \
+		--set 'certificate.uris[0]=spiffe://nico.local/$(SITE2_NS)/sa/elektra-site-agent' \
+		--set bootstrap.enabled=true && \
+	echo "✓ Site-2 agent ready" && \
+	oc -n $(SITE2_NS) rollout status statefulset/nico-rest-site-agent --timeout=120s
+
+# =============================================================================
+# Composite, status, cleanup
+# =============================================================================
+
+deploy-site2: site2-core site2-register site2-agent ## Deploy everything for site 2 (DB, namespace, Core, registration, agent)
+	@echo "" && \
+	echo "✅ Site 2 deployment complete!" && \
+	echo "   Site name:  $(SITE2_NAME)" && \
+	echo "   Site UUID:  $$(cat $(SITE2_ID_FILE))" && \
+	echo "   Namespace:  $(SITE2_NS)" && \
+	echo "" && \
+	echo "To exercise the multi-site flow, create (per-site) resources with" && \
+	echo "siteId $$(cat $(SITE2_ID_FILE)):" && \
+	echo "  1. IPBlock   (VpcPrefix requires one from the same site)" && \
+	echo "  2. VPC" && \
+	echo "  3. VpcPrefix (references the VPC and the IPBlock)" && \
+	echo "" && \
+	echo "Verify isolation: neither object should appear under site 1."
+
+status-site2: ## Show site-2 pods, Helm releases and registered sites
+	@echo "=== Pods ($(SITE2_NS)) ===" && \
+	oc get pods -n $(SITE2_NS) 2>/dev/null || echo "  (not deployed)" && \
+	echo "" && \
+	echo "=== Helm releases ($(SITE2_NS)) ===" && \
+	helm list -n $(SITE2_NS) 2>/dev/null && \
+	echo "" && \
+	echo "=== Site CR (nico-rest) ===" && \
+	if [ -f $(SITE2_ID_FILE) ]; then \
+		oc get site "site-$$(cat $(SITE2_ID_FILE))" -n nico-rest 2>/dev/null \
+			|| echo "  (Site CR not found)"; \
+	else \
+		echo "  (no $(SITE2_ID_FILE) — run site2-register)"; \
+	fi
+
+# Removes the site-2 Helm releases and namespace. The database is kept
+# (site2-db-rm removes it); the site registration in the REST API and its
+# Temporal namespace are also kept — delete the site via the API if needed.
+undeploy-site2: ## Remove the site-2 releases and namespace (keeps DB + registration)
+	@echo "This will remove the site-2 Helm releases and namespace $(SITE2_NS)." && \
+	read -p "Continue? (yes/no): " CONFIRM && \
+	[ "$$CONFIRM" = "yes" ] || { echo "Aborted."; exit 0; } && \
+	helm uninstall -n $(SITE2_NS) $(SITE2_AGENT_RELEASE) 2>/dev/null || true && \
+	helm uninstall -n $(SITE2_NS) $(SITE2_CORE_RELEASE) 2>/dev/null || true && \
+	oc delete namespace $(SITE2_NS) --ignore-not-found && \
+	echo "✓ Site-2 removed (database $(SITE2_DB) and site registration kept)"
+
+site2-db-rm: ## Drop the site-2 database from the shared nico-site-pg
+	@_CUR=$$(oc get postgrescluster nico-site-pg -n nico-system -o json) && \
+	if echo "$$_CUR" | jq -e --arg db "$(SITE2_DB)" \
+		'[.spec.users[] | select(.name == "nico") | (.databases // []) | index($$db)] | any' \
+		>/dev/null 2>&1; then \
+		echo "Removing $(SITE2_DB) from the PostgresCluster spec..." && \
+		_PATCH=$$(echo "$$_CUR" | jq -c --arg db "$(SITE2_DB)" \
+			'.spec.users |= map(if .name == "nico" then .databases |= map(select(. != $$db)) else . end) | {spec: {users: .spec.users}}') && \
+		oc patch postgrescluster nico-site-pg -n nico-system --type merge -p "$$_PATCH"; \
+	else \
+		echo "$(SITE2_DB) not listed in the PostgresCluster spec"; \
+	fi && \
+	_POD=$$(oc get pods -n nico-system -l postgres-operator.crunchydata.com/role=master \
+		--no-headers -o custom-columns=NAME:.metadata.name | head -1) && \
+	_PASS=$$(oc get secret nico-site-pg-pguser-nico -n nico-system \
+		-o jsonpath='{.data.password}' | base64 -d) && \
+	echo "Dropping database $(SITE2_DB) (terminating connections first)..." && \
+	oc exec $$_POD -n nico-system -c database -- env PGPASSWORD="$$_PASS" \
+		psql -U nico -d postgres -h 127.0.0.1 -c \
+		"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '$(SITE2_DB)';" && \
+	oc exec $$_POD -n nico-system -c database -- env PGPASSWORD="$$_PASS" \
+		psql -U nico -d postgres -h 127.0.0.1 -c \
+		"DROP DATABASE IF EXISTS $(SITE2_DB);" && \
+	echo "✓ $(SITE2_DB) removed"
+
+# =============================================================================
+# Help
+# =============================================================================
+
+help: ## Show this help
+	@awk 'BEGIN {FS = ":.*##"; printf "\nUsage:\n  make -f Makefile2 \033[36m<target>\033[0m [VAR=value]\n\nTargets:\n"} \
+	  /^[a-zA-Z0-9_-]+:.*?##/ { printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
+	@echo ""
+	@echo "Variables (set on the CLI or in the environment):"
+	@echo "  SITE2_NAME=$(SITE2_NAME)  SITE2_NS=$(SITE2_NS)  SITE2_DB=$(SITE2_DB)"
+	@echo "  SITE2_CORE_RELEASE=$(SITE2_CORE_RELEASE)  SITE2_AGENT_RELEASE=$(SITE2_AGENT_RELEASE)"
+
+.DEFAULT_GOAL := help

@@ -1,0 +1,47 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Red Hat, Inc. All rights reserved.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Post-renderer patches for the SITE 2 Core (nico-api only, namespace
+# nico-site2 — see Makefile2). COPIES of the namespace-agnostic Deployment
+# patches from ../nico-core/patches/ (kustomize rejects patch paths outside
+# its own root, so they cannot be shared by path): the DB credentials
+# secret keeps the same name (nico-site-pg-pguser-nico) because
+# `make -f Makefile2 site2-ns` copies it into nico-site2.
+# Keep the copies in sync with ../nico-core/patches/.
+resources:
+  - all.yaml
+
+patches:
+  # Core API deployment: fix Crunchy secret key (user not username)
+  - path: patches/fix-core-deployment-keys.yaml
+    target:
+      kind: Deployment
+      name: nico-api
+
+  # Make nico-roots (Vault CA) and site-config ConfigMap volumes optional
+  - path: patches/fix-core-optional-volumes.yaml
+    target:
+      kind: Deployment
+      name: nico-api
+
+  # Remove SYS_PTRACE (restricted-v2), set RUST_BACKTRACE=1
+  - path: patches/fix-core-security-context.yaml
+    target:
+      kind: Deployment
+      name: nico-api
+
+# Intentionally NOT included from ../nico-core:
+#   - remove-flow-namespace: nico-flow is disabled for site 2, so the
+#     nico-system Namespace resource is not rendered at all.
+#   - fix-core-migration / fix-core-secret-keys: they target the
+#     nico-api-migrate Job, which is a helm hook (helm.sh/hook:
+#     pre-install,pre-upgrade). Hook manifests bypass the kustomize
+#     post-renderer, so those patches never apply (verified with
+#     `helm template --post-renderer`). The Job's DATASTORE_USER key fix
+#     comes from patches/vendor/infra-controller.patch instead, and its
+#     DB host/name come from the chart-generated databaseConfig ConfigMap
+#     (helm/values/nico-core-site2.yaml: DB_HOST/DB_NAME). The pg_isready
+#     init container is unnecessary: the shared nico-site-pg instance is
+#     already running, and `make -f Makefile2 site2-db` creates the
+#     required extensions before the Job first runs.

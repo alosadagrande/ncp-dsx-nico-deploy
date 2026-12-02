@@ -1,0 +1,155 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Red Hat, Inc. All rights reserved.
+
+# =============================================================================
+# Values for SITE 2 — minimal Core (nico-api only) in namespace nico-site2.
+#
+# Layered over helm/values/nico-core.yaml by `make -f Makefile2 site2-core`.
+#
+# Differences from the default site (helm/values/nico-core.yaml +
+# nico-core-site.yaml):
+#   - Only nico-api is deployed. Site 2 has no hardware attached: the
+#     VPC/VpcPrefix path only needs the Core gRPC API, so DHCP/DNS/PXE/
+#     unbound/ssh-console/bmc-proxy/hardware-health/flow are disabled.
+#   - No MetalLB VIP: nico-api.externalService is disabled and the
+#     site-agent reaches the Core via its ClusterIP.
+#   - No boot-artifact sidecars: nothing PXE-boots at this site.
+#   - Database: nico_site2 on the SHARED nico-site-pg PostgresCluster
+#     (added to the existing PGO user `nico` by `make -f Makefile2
+#     site2-db`). The credentials secret keeps the site-1 name
+#     (nico-site-pg-pguser-nico) because it is copied verbatim into
+#     nico-site2 by `make -f Makefile2 site2-ns` — this lets the shared
+#     kustomize patches (helm/kustomize/nico-core-site2) apply unchanged.
+#   - Vault is shared with site 1. VAULT_SERVICE keeps the cross-namespace
+#     service DNS form `vault.nico-system`, which resolves cluster-wide
+#     (bare service names do not; `<svc>.<ns>` does).
+#   - siteConfig: same shape as nico-core-site.yaml (the Core refuses to
+#     start without resource pools, and tenant VPC creation requires the
+#     [fnn.routing_profiles.EXTERNAL] entry), with sitename = "site2".
+#     Pool ranges are reused verbatim: each Core owns its own database,
+#     so there is no cross-site conflict.
+# =============================================================================
+
+nico-bmc-proxy:
+  enabled: false
+nico-dhcp:
+  enabled: false
+nico-dns:
+  enabled: false
+nico-dsx-exchange-consumer:
+  enabled: false
+nico-hardware-health:
+  enabled: false
+nico-ntp:
+  enabled: false
+nico-pxe:
+  enabled: false
+nico-ssh-console-rs:
+  enabled: false
+unbound:
+  enabled: false
+nico-flow:
+  enabled: false
+nico-machine-a-tron:
+  enabled: false
+
+nico-api:
+  # No MetalLB VIP for site 2 — the site-agent connects via ClusterIP.
+  externalService:
+    enabled: false
+  # No PXE boot flow at this site.
+  bootArtifactContainers: []
+  # Database on the shared site PostgresCluster. `<svc>.<ns>` DNS form:
+  # nico-site-pg-primary lives in nico-system.
+  databaseConfig:
+    DB_HOST: "nico-site-pg-primary.nico-system"
+    DB_PORT: "5432"
+    DB_NAME: "nico_site2"
+  siteConfig:
+    enabled: true
+    nicoApiSiteConfig: |
+      sitename = "site2"
+      initial_domain_name = "nico.local"
+      attestation_enabled = false
+      tpm_required = false
+      # ASN del fabric para los route-targets EVPN (mismo valor que site 1:
+      # cada Core tiene su propia BD, sin conflicto cross-site).
+      datacenter_asn = 32325
+
+      # Tenant address space. Copiado de nico-core-site.yaml — solo config
+      # local del Core de site 2.
+      site_fabric_prefixes = ["10.180.65.0/24", "10.181.0.0/24"]
+
+      [site_explorer]
+      run_interval = "30s"
+      dpu_policy = "manage"
+
+      # Segmentos requeridos por el Core (reconcile_network_defs exige al
+      # menos un segmento admin). Sin DPUs en este site son inertes.
+      [networks.site2-underlay]
+      type = "underlay"
+      prefix = "172.16.2.0/24"
+      gateway = "172.16.2.1"
+      mtu = 1500
+      reserve_first = 5
+      allocation_strategy = "reserved"
+
+      [networks.site2-admin]
+      type = "admin"
+      prefix = "10.180.64.0/24"
+      gateway = "10.180.64.1"
+      mtu = 1500
+      reserve_first = 0
+
+      [pools.lo-ip]
+      type = "ipv4"
+      ranges = [{ start = "192.168.126.100", end = "192.168.126.150" }]
+
+      [pools.vpc-dpu-lo]
+      type = "ipv4"
+      ranges = [{ start = "10.101.0.1", end = "10.101.0.254" }]
+
+      [pools.secondary-vtep-ip]
+      type = "ipv4"
+      ranges = [{ start = "10.102.0.1", end = "10.102.0.254" }]
+
+      [pools.vni]
+      type = "integer"
+      ranges = [{ start = "100000", end = "199999" }]
+
+      [pools.vpc-vni]
+      type = "integer"
+      ranges = [{ start = "200000", end = "240000" }]
+
+      [pools.external-vpc-vni]
+      type = "integer"
+      ranges = [{ start = "300000", end = "399999" }]
+
+      [pools.vlan-id]
+      type = "integer"
+      ranges = [{ start = "100", end = "4094" }]
+
+      [pools.fnn-asn]
+      type = "integer"
+      ranges = [{ start = "4200000000", end = "4200000254" }]
+
+      [fnn]
+      use_vpc_vrf_loopback = true
+
+      [fnn.admin_vpc]
+      enabled = true
+      vpc_vni = 200000
+
+      [fnn.admin_vpc.routing_profile]
+      internal = true
+      route_target_imports = [ { asn = 32325, vni = 245001 } ]
+
+      # Requerido para crear VPCs de tenant (el site sync workflow busca el
+      # perfil "EXTERNAL" — ver comentario en nico-core-site.yaml).
+      [fnn.routing_profiles.EXTERNAL]
+      internal = true
+      route_target_imports = [ { asn = 32325, vni = 245001 } ]
+      route_targets_on_exports = [ { asn = 32325, vni = 299999 } ]
+
+      [network_security_group]
+      stateful_acls_enabled = true
+      max_network_security_group_size = 200

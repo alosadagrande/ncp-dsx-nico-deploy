@@ -16,3 +16,4 @@ helm/infra-site/charts/
 .idea
 *.tgz
 .handoffs/
+.site2-id
