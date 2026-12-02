@@ -39,7 +39,7 @@
 
 SHELL := /bin/bash
 
-.PHONY: site2-db site2-ns site2-core site2-register site2-agent
+.PHONY: site2-db site2-ns site2-vault site2-core site2-register site2-agent
 .PHONY: deploy-site2 status-site2 undeploy-site2 site2-db-rm
 
 # Upstream source repo (git submodule, read-only) — same as the main Makefile.
@@ -119,10 +119,14 @@ site2-db: ## Add the site-2 database + extensions to the shared nico-site-pg
 #     databases; same secret name so the kustomize patches apply unchanged)
 #   - nico-vault-approle-tokens / vault-unseal-secret: Vault access
 #     (AppRole auth is namespace-agnostic; Vault itself stays in nico-system)
+#   - nico-roots: Vault root CA, mounted at /var/run/secrets/forge-roots.
+#     nico-api refuses to start without it ("Vault root CA not found.
+#     Refusing to connect without TLS verification."). Site 1 has this
+#     secret created manually during bring-up — no chart owns it.
 # Re-run after a PGO/Vault credential rotation to refresh the copies.
 site2-ns: ## Create $(SITE2_NS) and copy the shared Vault/PG credentials into it
 	@oc create namespace $(SITE2_NS) --dry-run=client -o yaml | oc apply -f - && \
-	for sec in nico-site-pg-pguser-nico nico-vault-approle-tokens vault-unseal-secret; do \
+	for sec in nico-site-pg-pguser-nico nico-vault-approle-tokens vault-unseal-secret nico-roots; do \
 		echo "Copying secret $$sec -> $(SITE2_NS)"; \
 		oc get secret $$sec -n nico-system -o json | \
 			jq 'del(.metadata.uid, .metadata.resourceVersion, .metadata.creationTimestamp, .metadata.managedFields, .metadata.ownerReferences) | .metadata.namespace = "$(SITE2_NS)"' | \
@@ -130,13 +134,31 @@ site2-ns: ## Create $(SITE2_NS) and copy the shared Vault/PG credentials into it
 	done && \
 	echo "✓ $(SITE2_NS) ready"
 
+# Widen the Vault kubernetes-auth role `nico-api` to also accept the nico-api
+# ServiceAccount from SITE2_NS. nico-api derives the Vault role name from its
+# own ServiceAccount name (crates/secrets/src/forge_vault.rs:
+# service_account_role_name_from_jwt) and logs in with the pod's SA JWT;
+# vault-init (main Makefile) binds that role to nico-system only, so a pod in
+# SITE2_NS gets 403 "namespace not authorized". Same role name, same policy —
+# only the namespace binding is widened. Idempotent: re-running just rewrites
+# the same binding.
+site2-vault: ## Authorize the site-2 nico-api ServiceAccount in Vault (widen role binding)
+	@NS=nico-system && V=vault-0 && \
+	RT=$$(oc get secret vault-unseal-secret -n $$NS -o jsonpath='{.data.root-token}' | base64 -d) && \
+	oc exec $$V -n $$NS -- sh -c "export VAULT_TOKEN=$$RT VAULT_SKIP_VERIFY=true && \
+		vault write auth/kubernetes/role/nico-api \
+		bound_service_account_names=nico-api \
+		bound_service_account_namespaces=nico-system,$(SITE2_NS) \
+		policies=nico-vault-policy ttl=1h" && \
+	echo "✓ Vault role nico-api now accepts the nico-api SA from nico-system and $(SITE2_NS)"
+
 # Deploy the site-2 Core: nico-api only (see helm/values/nico-core-site2.yaml).
 # The vendor patch fixes the migration Job template (DATASTORE_USER key) —
 # hook manifests bypass the kustomize post-renderer, so the fix must live
 # in the vendored chart. Applied locally (without `git submodule update`,
 # which the main Makefile's patch-vendor runs and which can fail when the
 # submodule working tree sits at a different commit than the gitlink).
-site2-core: site2-db site2-ns ## Deploy the site-2 Core (nico-api only) into $(SITE2_NS)
+site2-core: site2-db site2-ns site2-vault ## Deploy the site-2 Core (nico-api only) into $(SITE2_NS)
 	@cd $(UPSTREAM) && \
 	if git apply --reverse --check $(CURDIR)/patches/vendor/infra-controller.patch >/dev/null 2>&1; then \
 		echo "Vendor patch already applied"; \
