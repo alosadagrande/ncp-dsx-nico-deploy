@@ -13,8 +13,13 @@
 
 global:
   image:
-    repository: quay.io/rh-ee-skapon
-    tag: latest
+    repository: quay.io/alosadag
+    # Must include the generic InvokeFlowGRPC workflow (upstream e8a626650,
+    # "feat(rest-api): add generic Flow gRPC proxy #4560"); older images like
+    # rh-ee-skapon:latest lack it and every cloud /tray call times out with
+    # "unable to find workflow type: InvokeFlowGRPC". Same build batch as the
+    # nico-flow:20261005 image.
+    tag: "20261005"
     pullPolicy: IfNotPresent
   # The Core gRPC client cert is issued by vault-nico-issuer (Vault PKI, the
   # same CA nico-api's server cert uses) so (a) nico-api trusts the site-agent's

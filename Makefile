@@ -673,6 +673,11 @@ deploy-flow:
 # purpose: it re-deploys the production site-agent, so it stays a deliberate
 # step. The site UUID is read from the site-registration secret, and every
 # previous --set is re-specified because helm upgrade drops them.
+#
+# The chart renders envConfig into a ConfigMap consumed via envFrom, so the
+# StatefulSet pod template does not change and the helm upgrade alone does
+# NOT restart the pod — the running agent keeps its old environment. An
+# explicit rollout restart is required for FLOW_GRPC_ENABLED to take effect.
 flow-agent:
 	@SITE_ID_VAL=$$(oc get secret site-registration -n nico-system \
 		-o jsonpath='{.data.site-uuid}' | base64 -d) && \
@@ -685,6 +690,8 @@ flow-agent:
 		--set envConfig.TEMPORAL_SUBSCRIBE_NAMESPACE="$$SITE_ID_VAL" \
 		--set envConfig.FLOW_GRPC_ENABLED="true" \
 		--set bootstrap.enabled=true && \
+	oc rollout restart statefulset/nico-rest-site-agent -n nico-system && \
+	oc rollout status statefulset/nico-rest-site-agent -n nico-system --timeout=120s && \
 	echo "✓ site-agent connected to flow.flow.svc.cluster.local"
 
 deploy-all-site: deploy-site-infra vault-init deploy-site
