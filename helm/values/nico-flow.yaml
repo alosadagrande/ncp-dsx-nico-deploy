@@ -1,0 +1,83 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Red Hat, Inc. All rights reserved.
+
+# =============================================================================
+# Values for the NICo Flow service (task, policy, and automation for
+# rack-level assets: trays, power shelves, rack power sequencing, firmware,
+# validation). Deployed with the standalone vendor chart:
+#
+#   helm upgrade --install -n flow nico-flow \
+#     helm/vendor/infra-controller/helm/nico-flow -f helm/values/nico-flow.yaml
+#
+# Validated against helm/vendor/infra-controller @ v2.4.0-pr (42afd77) —
+# where Flow moved out of the Core umbrella chart into its own chart.
+#
+# Prerequisites already satisfied by this lab:
+#   - database `flow` on nico-site-pg (PGO user `nico`; created by the
+#     site-infra chart with flow.enabled=true, including the uuid-ossp /
+#     pg_trgm / btree_gin extensions via databaseInitSQL)
+#   - Temporal namespace `flow` (created by infra-cloud: cloud, site, flow)
+#   - nico-rest-ca-issuer and vault-nico-issuer both chain to nico-root-ca,
+#     so the ca.crt in flow's SPIFFE secret verifies the nico-site-pg server
+#     cert (sslmode=prefer tolerates a mismatch anyway)
+#   - Core endpoint nico-api.nico-system:1079 (default) and the SPIFFE
+#     identity nico-flow@nico-system is in nico-api's InternalRBACRules
+#
+# What this file overrides vs the chart defaults:
+#   - image: lab registry (build with docker/ubi/Dockerfile.nico-flow)
+#   - database.host: the shared site PostgresCluster (chart default points
+#     at an upstream nico-pg-cluster that does not exist here)
+#   - database.flow.credentialsSecret: wrapper secret with `username`/`
+#     `password` keys (the chart reads key `username`; Crunchy PGO emits
+#     `user`) — created by the deploy steps from nico-site-pg-pguser-nico
+#   - temporal.host: this lab's Temporal frontend (chart default uses the
+#     upstream temporal namespace)
+#
+# NOTE: the chart's `createNamespace: false` does not actually disable the
+# Namespace resource (`{{ if .Values.createNamespace | default true }}`
+# treats false as empty in sprig) — the chart always applies it. The deploy
+# steps pre-create the namespace anyway (for the DB credentials secret);
+# Helm adopts/patches the pre-existing Namespace without conflict.
+# =============================================================================
+
+global:
+  image:
+    # Built from docker/ubi/Dockerfile.nico-flow — adjust to your registry.
+    repository: quay.io/alosadag
+    tag: "20261005"
+    pullPolicy: IfNotPresent
+  certificate:
+    issuerRef:
+      kind: ClusterIssuer
+      name: vault-nico-issuer
+      group: cert-manager.io
+  spiffe:
+    trustDomain: nico.local
+
+flowEnv: production
+
+images:
+  flow:
+    repository: ""   # defaults to <global.image.repository>/nico-flow
+    tag: ""
+
+database:
+  host: nico-site-pg-primary.nico-system
+  port: 5432
+  flow:
+    name: flow
+    # Wrapper secret in the `flow` namespace with username/user/password
+    # keys, copied from nico-site-pg-pguser-nico (nico-system).
+    credentialsSecret: flow-db-credentials
+
+nicoCoreApi:
+  url: nico-api.nico-system.svc.cluster.local:1079
+
+temporal:
+  host: temporal-frontend.nico-rest
+  port: 7233
+  namespace: flow
+
+# Defaults are fine: inventory sync every 1m, leak detection every 1m.
+flowConfig:
+  inventoryRunFrequency: 1m
+  leakDetectionInterval: 1m

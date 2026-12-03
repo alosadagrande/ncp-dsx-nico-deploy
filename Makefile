@@ -5,7 +5,7 @@
 .PHONY: docker-build-ubi docker-push-ubi docker-build-core docker-push-core docker-build-nicocli docker-push-nicocli helm-dep-build helm-lint helm-template
 .PHONY: build-machine-a-tron bootstrap-machine-a-tron machine-a-tron-status
 .PHONY: deploy-prereqs deploy-cloud-infra deploy-cloud
-.PHONY: deploy-site-infra vault-init vault-admin-cert ensure-ssh-host-key deploy-site deploy-site-agent deploy-flow
+.PHONY: deploy-site-infra vault-init vault-admin-cert ensure-ssh-host-key deploy-site deploy-site-agent deploy-flow flow-agent
 .PHONY: deploy-all-cloud patch-keycloak-route bootstrap-org deploy-all-site status undeploy
 .PHONY: reset-dpu-endpoint
 
@@ -15,6 +15,7 @@ UPSTREAM ?= helm/vendor/infra-controller
 # Upstream chart paths
 NICO_REST_CHART := $(UPSTREAM)/helm/rest/nico-rest
 NICO_CORE_CHART := $(UPSTREAM)/helm
+NICO_FLOW_CHART := $(UPSTREAM)/helm/nico-flow
 NICO_SITE_AGENT_CHART := $(UPSTREAM)/helm/rest/nico-rest-site-agent
 NICO_TEMPORAL_CHART := $(UPSTREAM)/rest-api/temporal-helm/temporal
 
@@ -621,9 +622,70 @@ endif
 		--set envConfig.TEMPORAL_SUBSCRIBE_NAMESPACE=$$SITE_ID_VAL \
 		--set bootstrap.enabled=true
 
-# NOTE: there is no standalone deploy-flow target — Flow ships inside the
-# nico-core umbrella chart (values: nico-flow.enabled=true), so installing it
-# separately collides on the namespace and the `flow` ServiceAccount.
+# =============================================================================
+# Deploy — NICo Flow (standalone chart, vendor >= v2.4.0-pr)
+# =============================================================================
+
+# Flow moved out of the Core umbrella chart into its own chart at v2.4.0-pr
+# (commit 845351a4a "feat(helm): make core NICo components mandatory"). It
+# provides rack-level asset management (trays, power sequencing, firmware,
+# validation) and backs the REST /tray, /rack and /task endpoints.
+#
+# Prerequisites (already satisfied by a default deploy-all-site):
+#   - database `flow` on nico-site-pg, with the uuid-ossp/pg_trgm/btree_gin
+#     extensions (site-infra chart, flow.enabled=true)
+#   - Temporal namespace `flow` (infra-cloud chart)
+#
+# The DB credentials secret: the chart reads key `username` from
+# database.flow.credentialsSecret, but Crunchy PGO emits `user` — and the
+# pguser secret lives in nico-system, not in the flow namespace. The target
+# creates a translated copy (flow-db-credentials) ONLY when it does not
+# already exist: helm/infra-site/templates/flow-creds-eso.yaml can also own
+# it via a ClusterExternalSecret (after a `make deploy-site-infra`), and
+# whichever provisioned it first keeps it (the CES uses creationPolicy
+# Merge, so there is no ownership fight).
+#
+# The namespace is pre-created WITH the Helm ownership metadata of the
+# nico-flow release: Helm 3 refuses to adopt an existing namespace without
+# it ("invalid ownership metadata"), and the secret must exist before the
+# Deployment starts. The nico-flow chart applies the same namespace on
+# install (with resource-policy: keep), so the flow chart remains its only
+# Helm owner.
+deploy-flow:
+	@oc create namespace flow 2>/dev/null || true && \
+	oc label namespace flow nico.nvidia.com/managed=true app.kubernetes.io/managed-by=Helm --overwrite && \
+	oc annotate namespace flow meta.helm.sh/release-name=nico-flow meta.helm.sh/release-namespace=flow --overwrite && \
+	if ! oc get secret flow-db-credentials -n flow >/dev/null 2>&1; then \
+		echo "Creating flow-db-credentials (wrapper of nico-site-pg-pguser-nico)..." && \
+		oc get secret nico-site-pg-pguser-nico -n nico-system -o json | \
+			jq 'del(.metadata.uid, .metadata.resourceVersion, .metadata.creationTimestamp, .metadata.managedFields, .metadata.ownerReferences) | .metadata.namespace = "flow" | .metadata.name = "flow-db-credentials" | .data.username = .data.user' | \
+			oc apply -f -; \
+	else \
+		echo "flow-db-credentials already present — skipping (ESO may own it)"; \
+	fi && \
+	helm upgrade --install -n flow nico-flow \
+		$(NICO_FLOW_CHART) --wait --timeout 5m \
+		-f helm/values/nico-flow.yaml && \
+	oc rollout status deployment/flow -n flow --timeout=120s && \
+	echo "✓ Flow ready (gRPC: flow.flow.svc.cluster.local:50051)"
+
+# Reconnect the site-1 site-agent to Flow. Kept separate from deploy-flow on
+# purpose: it re-deploys the production site-agent, so it stays a deliberate
+# step. The site UUID is read from the site-registration secret, and every
+# previous --set is re-specified because helm upgrade drops them.
+flow-agent:
+	@SITE_ID_VAL=$$(oc get secret site-registration -n nico-system \
+		-o jsonpath='{.data.site-uuid}' | base64 -d) && \
+	{ [ -n "$$SITE_ID_VAL" ] || { echo "ERROR: site-registration secret not found in nico-system"; exit 1; }; } && \
+	echo "=== Enabling Flow on the site-agent (site $$SITE_ID_VAL) ===" && \
+	helm upgrade --install -n nico-system nico-rest-site-agent \
+		$(NICO_SITE_AGENT_CHART) --wait --timeout 5m \
+		-f helm/values/nico-rest-site-agent.yaml \
+		--set envConfig.CLUSTER_ID="$$SITE_ID_VAL" \
+		--set envConfig.TEMPORAL_SUBSCRIBE_NAMESPACE="$$SITE_ID_VAL" \
+		--set envConfig.FLOW_GRPC_ENABLED="true" \
+		--set bootstrap.enabled=true && \
+	echo "✓ site-agent connected to flow.flow.svc.cluster.local"
 
 deploy-all-site: deploy-site-infra vault-init deploy-site
 
@@ -670,6 +732,11 @@ status:
 	echo "" && \
 	echo "=== Site (nico-system) ===" && \
 	oc get pods -n nico-system --no-headers 2>/dev/null | \
+		awk '{count[$$3]++} END {for (s in count) printf "%s: %d  ", s, count[s]; print ""}' || \
+	echo "(not deployed)" && \
+	echo "" && \
+	echo "=== Flow (flow) ===" && \
+	oc get pods -n flow --no-headers 2>/dev/null | \
 		awk '{count[$$3]++} END {for (s in count) printf "%s: %d  ", s, count[s]; print ""}' || \
 	echo "(not deployed)"
 

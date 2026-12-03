@@ -1,0 +1,128 @@
+{{/*
+SPDX-FileCopyrightText: Copyright (c) 2026 Red Hat, Inc. All rights reserved.
+
+ESO resources that publish the site Postgres credentials into every
+nico.nvidia.com/managed=true namespace as flow-db-credentials, for the
+standalone NICo Flow chart (vendor >= v2.4.0-pr). The Flow chart reads key
+`username`; Crunchy PGO emits `user` — the template re-emits both keys, same
+as migration-creds-eso.yaml does for the Core migration Job.
+
+Design notes:
+  - The `flow` namespace is owned by the nico-flow Helm release (the chart
+    creates it, and `make deploy-flow` pre-creates it with the Helm
+    ownership metadata so the credentials secret can exist first). This
+    template must NOT apply the namespace: two Helm releases cannot both
+    own it, and namespace-less resources here would fail `deploy-site-infra`
+    on clusters where Flow is not deployed yet.
+  - Hence ClusterSecretStore + ClusterExternalSecret instead of namespaced
+    resources: the CES only creates an ExternalSecret in namespaces that
+    exist AND carry the nico.nvidia.com/managed label (set by both the flow
+    chart's namespace template and `make deploy-flow`), so this chart never
+    requires the flow namespace to be there.
+  - creationPolicy: Merge — coexists with the bootstrap secret `make
+    deploy-flow` creates (no ESO ownership requirement) and is not deleted
+    if this release is uninstalled.
+*/}}
+{{- if .Values.flow.enabled }}
+---
+# ServiceAccount used by the ClusterSecretStore to read secrets from the
+# site namespace. Lives in the site namespace; granted read access to the
+# Postgres user secret by the Role and RoleBinding below.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: eso-flow-reader
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "nvidia-infra-controller-site-infra.labels" . | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: eso-flow-pg-secret-reader
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "nvidia-infra-controller-site-infra.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "watch"]
+    resourceNames: ["nico-site-pg-pguser-nico"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: eso-flow-pg-secret-reader
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "nvidia-infra-controller-site-infra.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: eso-flow-pg-secret-reader
+subjects:
+  - kind: ServiceAccount
+    name: eso-flow-reader
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: external-secrets.io/v1
+kind: ClusterSecretStore
+metadata:
+  name: nico-site-secrets
+  labels:
+    {{- include "nvidia-infra-controller-site-infra.labels" . | nindent 4 }}
+spec:
+  provider:
+    kubernetes:
+      remoteNamespace: {{ .Release.Namespace }}
+      server:
+        caProvider:
+          type: ConfigMap
+          name: kube-root-ca.crt
+          key: ca.crt
+          namespace: {{ .Release.Namespace }}
+      auth:
+        serviceAccount:
+          name: eso-flow-reader
+          namespace: {{ .Release.Namespace }}
+---
+apiVersion: external-secrets.io/v1beta1
+kind: ClusterExternalSecret
+metadata:
+  name: flow-db-credentials
+  labels:
+    {{- include "nvidia-infra-controller-site-infra.labels" . | nindent 4 }}
+spec:
+  refreshInterval: 30s
+  # Only namespaces that exist and carry the managed label — the flow
+  # namespace is created by the nico-flow chart / `make deploy-flow`.
+  namespaceSelector:
+    matchLabels:
+      nico.nvidia.com/managed: "true"
+  externalSecretSpec:
+    refreshInterval: 30s
+    secretStoreRef:
+      name: nico-site-secrets
+      kind: ClusterSecretStore
+    target:
+      name: flow-db-credentials
+      # Merge: create if absent, merge into the bootstrap secret otherwise,
+      # and never delete it on removal — no ownership fight with the secret
+      # `make deploy-flow` may have created first.
+      creationPolicy: Merge
+      template:
+        type: Opaque
+        data:
+          user: "{{ "{{ .user }}" }}"
+          username: "{{ "{{ .user }}" }}"
+          password: "{{ "{{ .password }}" }}"
+    data:
+      - secretKey: user
+        remoteRef:
+          key: nico-site-pg-pguser-nico
+          property: user
+      - secretKey: password
+        remoteRef:
+          key: nico-site-pg-pguser-nico
+          property: password
+{{- end }}
