@@ -35,7 +35,7 @@ nico-api:
       # CSL OOB VRF once that VRF imports their route targets (OSAC-7351 lab).
       # List only tenant ranges: never the admin (10.180.64.0/24) or OOB/underlay
       # (172.16.x) networks.
-      site_fabric_prefixes = ["10.180.65.0/24", "10.181.0.0/24"]
+      site_fabric_prefixes = ["10.180.65.0/24", "10.181.0.0/24", "10.182.0.0/16"]
 
       [site_explorer]
       run_interval = "30s"
