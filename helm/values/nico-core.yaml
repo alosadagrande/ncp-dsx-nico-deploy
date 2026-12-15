@@ -8,14 +8,13 @@
 
 global:
   image:
-    # Built from docker/ubi/Dockerfile.nico-core — quay.io/fdupont-redhat/nico-core
-    # never shipped nico-dhcp/nico-hardware-health/nico-pxe/nico-ssh-console-rs
-    # binaries. Pinned to an immutable tag, not `latest`: this quay.io namespace
-    # already had a stale `latest` cached on cluster nodes from an unrelated
-    # build, and IfNotPresent kept serving it after a new push under the same tag.
-    repository: quay.io/alosadag/nico
-    # tag: "20261007-fix-i210-amd64"
-    tag: "20261029-fix-i210-hpl-inband-amd64"
+    # Konflux build of the infra-controller pin (2fdd89168 = 2.4.0-rc.9+46),
+    # dsx-ai-factory commit e25482121 (2026-12-08). The tag is MOVING — the
+    # digest below is what this upgrade was validated against; record any
+    # re-pull. Charts and binaries now come from the same commit.
+    #   digest: sha256:80179da7d6471656e43da5c3bb7e8e15721ac141b44689e7fb466876da118168
+    repository: quay.io/redhat-user-workloads/dsx-ai-factory-tenant/infra-controller-core
+    tag: "main"
     pullPolicy: IfNotPresent
   spiffe:
     trustDomain: nico.local
@@ -82,6 +81,10 @@ nico-api:
       configMapName: vault-cluster-info
     databaseCredentials:
       secretName: nico-site-pg-pguser-nico
+      # Crunchy PGO pguser secrets carry the key "user"; the chart default is
+      # "username". Replaces the old vendor patch (pre-2.4 the key was
+      # hardcoded and required patching the migration-job template).
+      usernameKey: user
     databaseConfig:
       configMapName: nico-system-nico-database-config
     nicoWebHostname:
@@ -107,6 +110,7 @@ nico-bmc-proxy:
       configMapName: vault-cluster-info
     databaseCredentials:
       secretName: nico-site-pg-pguser-nico
+      usernameKey: user
     databaseConfig:
       configMapName: nico-system-nico-database-config
 nico-dhcp:

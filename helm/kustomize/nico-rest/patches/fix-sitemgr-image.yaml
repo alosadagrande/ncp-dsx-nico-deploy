@@ -1,0 +1,25 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Red Hat, Inc. All rights reserved.
+
+# TEMPORARY bridge until Konflux gains an infra-controller-rest-site-manager
+# pipeline: the chart only supports <global.repository>/<image.name>:<global.tag>
+# (no per-subchart repository override), and every other REST component comes
+# from the Konflux tenant registry. This patch rewrites the site-manager image
+# to the bridge build — produced with the official Containerfile from
+# dsx-ai-factory (docker/infra-controller/Dockerfile.infra-controller-rest-
+# site-manager) against the SAME submodule pin (2fdd89168) as the Konflux
+# build of 2026-12-08, so charts and binaries stay commit-coherent.
+#
+# DELETE THIS PATCH when quay.io/redhat-user-workloads/dsx-ai-factory-tenant/
+# infra-controller-rest-site-manager:main exists (verify with:
+#   skopeo inspect docker://quay.io/redhat-user-workloads/dsx-ai-factory-tenant/infra-controller-rest-site-manager:main
+# ) and switch the subchart values to the tenant registry.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nico-rest-site-manager
+spec:
+  template:
+    spec:
+      containers:
+        - name: site-manager
+          image: quay.io/alosadag/infra-controller-rest-site-manager:20261215-2.4rc9

@@ -33,3 +33,25 @@ Applied automatically by `make patch-vendor` (wired into `helm-dep-build` and
 (`git apply --reverse --check`) and fails loudly if the submodule commit has
 moved so the patch no longer applies cleanly — rebase the patch onto the new
 commit or update the submodule pin.
+
+---
+
+## History: patch retired at the 2.4.0-rc.9+46 pin (2026-12)
+
+`infra-controller.patch` was removed when the submodule moved to the
+rh-ecosystem-edge fork pin `2fdd89168` (2.4.0-rc.9+46): both fixes became
+values knobs upstream and no longer require patching hook templates.
+
+1. The rest-db migration Job's `securityContext` is now rendered from
+   `.Values.podSecurityContext` — set `runAsNonRoot: true` with
+   `runAsUser`/`fsGroup: null` in the nico-rest-db values (done in
+   `helm/values/nico-rest.yaml`).
+
+2. The nico-api migration Job's secret key is now
+   `.Values.envFrom.databaseCredentials.usernameKey` (default "username") —
+   set `usernameKey: user` in the nico-api/nico-bmc-proxy envFrom blocks
+   (done in `helm/values/nico-core.yaml`).
+
+The `patch-vendor` Makefile target remains (skipping when no patch file
+exists) so a future pin move that needs a hook patch can just drop a new
+`.patch` file here.

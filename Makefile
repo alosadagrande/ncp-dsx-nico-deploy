@@ -269,6 +269,7 @@ VENDOR_PATCH := patches/vendor/infra-controller.patch
 
 patch-vendor:
 	git submodule update --init
+ifneq ($(wildcard $(VENDOR_PATCH)),)
 	@cd $(UPSTREAM) && \
 	if git apply --reverse --check $(CURDIR)/$(VENDOR_PATCH) >/dev/null 2>&1; then \
 		echo "Vendor patch already applied"; \
@@ -279,6 +280,9 @@ patch-vendor:
 		echo "The submodule may have moved — rebase the patch or update the pin." >&2; \
 		exit 1; \
 	fi
+else
+	@echo "No vendor patch present — skipping ($(VENDOR_PATCH))"
+endif
 
 helm-dep-build:
 	git submodule update --init

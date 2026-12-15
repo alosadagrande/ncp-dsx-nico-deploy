@@ -7,22 +7,16 @@ resources:
   - all.yaml
 
 patches:
-  # Remove hardcoded runAsUser/fsGroup for OpenShift SCC compatibility
-  - path: patches/fix-db-security-context.yaml
+  # TEMPORARY: bridge site-manager to the quay.io/alosadag build until Konflux
+  # gains the pipeline (chart composes <tenant>/<name>:<tag> with no per-chart
+  # repository override). See the patch header for removal criteria.
+  - path: patches/fix-sitemgr-image.yaml
     target:
-      kind: Job
-      name: nico-rest-db-migration-latest
-  # Fix imagePullPolicy on db migration init container
-  - path: patches/fix-db-pullpolicy.yaml
-    target:
-      kind: Job
-      name: nico-rest-db-migration-latest
-  # Add PGSSLMODE for Crunchy PGO TLS connections
-  - path: patches/fix-db-sslmode.yaml
-    target:
-      kind: Job
-      name: nico-rest-db-migration-latest
+      kind: Deployment
+      name: nico-rest-site-manager
   # Remove hardcoded runAsUser/fsGroup on all REST Deployments for OpenShift SCC
+  # (the migration Job securityContext is now values-driven: see
+  # nico-rest-db.podSecurityContext in helm/values/nico-rest.yaml)
   - path: patches/fix-rest-security-context.yaml
     target:
       kind: Deployment

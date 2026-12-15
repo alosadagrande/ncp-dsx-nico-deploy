@@ -8,8 +8,17 @@
 
 global:
   image:
-    repository: quay.io/alosadag
-    tag: "20261005"
+    # Konflux tenant registry — base path; each subchart appends
+    # /<image.name> (overridden per service below). Build of the
+    # infra-controller pin 2fdd89168 (dsx-ai-factory @ e25482121,
+    # 2026-12-08). Tag is MOVING; digests validated in this upgrade:
+    #   rest-api:        sha256:415727bbc3117197d3dfd2aeb002c2992b8cf2cfc8eda7fa5521d3896658878d
+    #   rest-workflow:   sha256:06d1d38d757faebab36d4453fa3c31af532e4dd3010b53d7be709b037e96ef81
+    #   rest-db:         sha256:8f3674a1c9b93f8aae2360c1debbf62c5bd5356375b5726db7c4d6d1df56f25c
+    #   rest-cert-mgr:   sha256:cfb9fd4280df59a016949f9e06cfcfb5490690acb1118e9904bec9c8d2ea8bbb
+    #   rest-site-agent: sha256:6311ffe38f7234b2e52d6c5c39091b04d030d61ef50f2a9bb3336cb10a52d72b
+    repository: quay.io/redhat-user-workloads/dsx-ai-factory-tenant
+    tag: "main"
     pullPolicy: IfNotPresent
   certificate:
     issuerRef:
@@ -44,6 +53,9 @@ nico-rest-common:
         - site-worker
 
 nico-rest-api:
+  # Konflux image name (was nico-rest-api under the personal quay namespace)
+  image:
+    name: infra-controller-rest-api
   replicaCount: 1
   service:
     type: ClusterIP
@@ -109,6 +121,8 @@ nico-rest-api:
       enabled: false
 
 nico-rest-workflow:
+  image:
+    name: infra-controller-rest-workflow
   cloudWorker:
     replicaCount: 1
   siteWorker:
@@ -148,6 +162,12 @@ nico-rest-workflow:
       enabled: false
 
 nico-rest-site-manager:
+  # Konflux image name — but the tenant registry does not carry site-manager
+  # yet, so the deployment image is bridged via kustomize patch
+  # patches/fix-sitemgr-image.yaml (quay.io/alosadag bridge build from the
+  # same pin). Delete the patch when the Konflux pipeline exists.
+  image:
+    name: infra-controller-rest-site-manager
   replicaCount: 1
   args:
     listenPort: 8100
@@ -163,11 +183,15 @@ nico-rest-site-manager:
     commonName: nico-rest-site-manager
 
 nico-rest-cert-manager:
+  image:
+    name: infra-controller-rest-cert-manager
   enabled: true
   secrets:
     caSigningSecret: ca-signing-secret
 
 nico-rest-db:
+  image:
+    name: infra-controller-rest-db
   waitForPostgres:
     image: registry.redhat.io/rhel10/postgresql-18:latest
   db:
@@ -175,5 +199,17 @@ nico-rest-db:
     port: "5432"
     name: nico
     user: nico
+    # libpq TLS mode for the migration connection (PGSSLMODE) — required for
+    # Crunchy PGO TLS-enforced connections. Replaces the kustomize patch
+    # fix-db-sslmode.yaml (the chart gained db.sslMode at the 2.4 pin).
+    sslMode: require
+  # OpenShift restricted-v2: the chart defaults pin runAsUser/fsGroup to 1000,
+  # which the SCC rejects (outside the namespace range). Null only the fixed
+  # UID/GID so the SCC assigns them; keep the non-root assertion. This
+  # replaces the old vendor patch hunk for the migration Job hook.
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: null
+    fsGroup: null
   secrets:
     dbCreds: nico-cloud-pg-pguser-nico

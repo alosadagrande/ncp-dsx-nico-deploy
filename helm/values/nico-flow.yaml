@@ -57,8 +57,11 @@ flowEnv: production
 
 images:
   flow:
-    repository: ""   # defaults to <global.image.repository>/nico-flow
-    tag: ""
+    # Konflux build of the pin (2fdd89168): the chart composes
+    # <repository>:<tag> directly, so the full path goes here.
+    #   digest: sha256:8139565dd85b38116fee82e77bf3cb161acfc33ede20ca006067bf42e1078803
+    repository: quay.io/redhat-user-workloads/dsx-ai-factory-tenant/infra-controller-flow
+    tag: "main"
 
 database:
   host: nico-site-pg-primary.nico-system
