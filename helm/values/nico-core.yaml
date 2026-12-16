@@ -117,9 +117,11 @@ nico-dhcp:
   enabled: true
   config:
     kea:
-      # Chart default is a Debian path; our UBI image installs kea from
-      # ISC's repo (RHEL layout) — see docker/ubi/Dockerfile.nico-core.
-      hookLibraryPath: "/usr/lib/kea/hooks/libdhcp.so"
+      # Konflux image (infra-controller-core) installs kea from ISC's repo
+      # (RHEL layout: /usr/lib64/kea/hooks). The old custom UBI image used
+      # /usr/lib/kea/hooks; the chart default is Debian multiarch
+      # (/usr/lib/x86_64-linux-gnu/...) — both wrong for this image.
+      hookLibraryPath: "/usr/lib64/kea/hooks/libdhcp.so"
       # These are per-cluster values, NOT portable defaults: DHCP advertises
       # them (option 6 / provisioning) to the booting client. For REAL hardware
       # the client is on the physical provisioning network (172.16.2.x here), so
