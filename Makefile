@@ -881,14 +881,14 @@ post-upgrade:
 		if [ "$$bad" != "0" ]; then echo "⚠ $$ns: $$bad unhealthy"; unhealthy=1; oc get pods -n $$ns --no-headers | grep -vE "Running|Completed"; fi; \
 	done; \
 	[ "$$unhealthy" = "0" ] && echo "✓ all namespaces healthy" || echo "⚠ resolve unhealthy pods before proceeding"; \
-	oc logs -n nico-system nico-rest-site-agent-0 --tail=200 2>/dev/null | grep -q "Successfully registered InvokeFlowGRPC workflow and activity" \
+	oc logs -n nico-system nico-rest-site-agent-0 --since=1h 2>/dev/null | grep -q "Successfully registered InvokeFlowGRPC workflow and activity" \
 		&& echo "✓ site-agent: InvokeFlowGRPC registered" \
-		|| echo "⚠ site-agent: InvokeFlowGRPC NOT in recent logs — check oc logs -f nico-rest-site-agent-0 -n nico-system"; \
+		|| echo "⚠ site-agent: InvokeFlowGRPC NOT in logs (last 1h) — check oc logs -f nico-rest-site-agent-0 -n nico-system"; \
 	oc get images -o name >/dev/null 2>&1; \
-	echo "" && echo "Manual checks (need \$\$TOKEN from utils/keycloak_token_gen.sh):" && \
-	echo "  curl -sk -H \"Authorization: Bearer \$\$TOKEN\" \"\$\$API_URL/v2/org/ncx/nico/machine?siteId=\$\$SITE1\" | jq '. | length'" && \
-	echo "  curl -sk -H \"Authorization: Bearer \$\$TOKEN\" \"\$\$API_URL/v2/org/ncx/nico/tray?siteId=\$\$SITE1\" | jq '. | length'" && \
-	echo "  curl -sk -H \"Authorization: Bearer \$\$TOKEN\" \"\$\$API_URL/v2/org/ncx/nico/tray/validation?siteId=\$\$SITE1\" | jq '.matchCount'" && \
+	echo "" && echo 'Manual checks (need $$TOKEN from utils/keycloak_token_gen.sh, $$SITE1 and $$API_URL set):' && \
+	echo '  curl -sk -H "Authorization: Bearer $$TOKEN" "$$API_URL/v2/org/ncx/nico/machine?siteId=$$SITE1" | jq ". | length"' && \
+	echo '  curl -sk -H "Authorization: Bearer $$TOKEN" "$$API_URL/v2/org/ncx/nico/tray?siteId=$$SITE1" | jq -r ".[].type" | sort | uniq -c' && \
+	echo '  curl -sk -H "Authorization: Bearer $$TOKEN" "$$API_URL/v2/org/ncx/nico/tray/validation?siteId=$$SITE1" | jq ".totalDiffs,.matchCount"' && \
 	echo "and diff VIPs against the baseline in $(BACKUP_DIR)/pre-vips.txt"
 
 undeploy:
