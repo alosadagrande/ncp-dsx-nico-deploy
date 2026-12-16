@@ -32,18 +32,23 @@
 #   - temporal.host: this lab's Temporal frontend (chart default uses the
 #     upstream temporal namespace)
 #
-# NOTE: the chart's `createNamespace: false` does not actually disable the
-# Namespace resource (`{{ if .Values.createNamespace | default true }}`
-# treats false as empty in sprig) — the chart always applies it. The deploy
-# steps pre-create the namespace anyway (for the DB credentials secret);
-# Helm adopts/patches the pre-existing Namespace without conflict.
+# NOTE: the `createNamespace | default true` sprig bug that made the chart
+# always apply its Namespace resource was fixed upstream — at the 2.4.0-rc.9+46
+# pin the template is a plain `{{ if .Values.createNamespace }}` and
+# `createNamespace: false` (below) is respected. The deploy steps still
+# pre-create the namespace (for the DB credentials secret and Helm ownership
+# metadata) — with createNamespace: false the chart no longer renders it at
+# all, so there is no adoption/conflict either way.
 # =============================================================================
 
 global:
   image:
-    # Built from docker/ubi/Dockerfile.nico-flow — adjust to your registry.
-    repository: quay.io/alosadag
-    tag: "20261005"
+    # The flow image is fully overridden in images.flow below (the Konflux
+    # tenant build of the pin) — this block only feeds the chart's fallback
+    # composition `<repository>/nico-<component>:<tag>`, which no longer
+    # matches the Konflux image names. Kept minimal: pullPolicy is the only
+    # field the chart reads unconditionally; the empty repo/tag defaults come
+    # from the chart itself and are never reached.
     pullPolicy: IfNotPresent
   certificate:
     issuerRef:
@@ -54,6 +59,11 @@ global:
     trustDomain: nico.local
 
 flowEnv: production
+
+# The chart default is false; set explicitly so the chart never renders its
+# own Namespace — the deploy steps pre-create `flow` with Helm ownership
+# metadata (for the DB credentials secret) and the chart must not fight it.
+createNamespace: false
 
 images:
   flow:

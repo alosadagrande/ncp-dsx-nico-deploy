@@ -17,10 +17,6 @@ resources:
 
 patches:
   # Remove nico-flow Namespace resource (conflicts with Helm ownership)
-  - path: patches/remove-flow-namespace.yaml
-    target:
-      kind: Namespace
-      name: nico-system
 
   # Core migration: pg_isready init, backoffLimit, fix secret key
   - path: patches/fix-core-migration.yaml

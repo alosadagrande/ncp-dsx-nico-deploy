@@ -253,41 +253,9 @@ unbound:
     - name: carbide-api.forge
       addresses: ["172.16.2.14"]
 
-nico-flow:
-  enabled: true
-  createNamespace: false
-  flowEnv: production
-  images:
-    flow:
-      repository: quay.io/fdupont-redhat/nico-flow
-      tag: latest
-  database:
-    host: nico-site-pg-primary
-    port: 5432
-    certPath: ""
-    flow:
-      name: flow
-      credentialsSecret: nico-site-pg-pguser-nico
-  nicoCoreApi:
-    url: nico-api:1079
-  temporal:
-    host: temporal-frontend.nico-rest
-    port: 7233
-    namespace: flow
-    enableTls: true
-    serverName: interservice.server.temporal.local
-    certPath: /var/run/secrets/temporal-client-certs
-  temporalCert:
-    enabled: true
-    issuerRef:
-      kind: ClusterIssuer
-      name: nico-rest-ca-issuer
-      group: cert-manager.io
-  vault:
-    address: https://vault.nico-system:8200
-  certificate:
-    apiIdentity:
-      namespace: nico-system
-      serviceName: nico-flow
-  imagePullSecret:
-    create: false
+# NOTE: Flow is NOT part of the Core umbrella chart at the 2.4.0-rc.9+46 pin
+# (it ships as the standalone helm/nico-flow chart). The nico-flow values
+# block that used to live here — from the 2.3.0-pr vendor, where Flow was a
+# umbrella subchart — was dead config at this pin and has been removed.
+# Deploy Flow with `make deploy-flow` (helm/values/nico-flow.yaml), which
+# pulls the Konflux build of the same pin.
