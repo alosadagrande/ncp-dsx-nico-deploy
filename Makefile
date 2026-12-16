@@ -790,7 +790,11 @@ reset-dpu-endpoint:
 # phases, and use the logical dumps as the recovery point of last resort.
 # =============================================================================
 
-BACKUP_DIR ?= backups/upgrade-$(shell date +%Y%m%d-%H%M%S)
+# NOTE: ':=' (not '?=') — simply-expanded so the timestamp is evaluated once
+# at parse time; with '?=' every reference would re-run date and the final
+# `ls` would point at a directory created a minute later (hit in the first
+# run of the 2.4 upgrade). Override on the command line still works.
+BACKUP_DIR := backups/upgrade-$(shell date +%Y%m%d-%H%M%S)
 UPGRADE_NAMESPACES := nico-system nico-rest flow temporal vault
 SITE_DBS ?= nico flow nico_site2
 CLOUD_DBS ?= nico temporal temporal_visibility keycloak
