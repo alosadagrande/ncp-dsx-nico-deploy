@@ -162,10 +162,10 @@ nico-rest-workflow:
       enabled: false
 
 nico-rest-site-manager:
-  # Konflux image name — but the tenant registry does not carry site-manager
-  # yet, so the deployment image is bridged via kustomize patch
-  # patches/fix-sitemgr-image.yaml (quay.io/alosadag bridge build from the
-  # same pin). Delete the patch when the Konflux pipeline exists.
+  # Konflux image name — the tenant registry carries the site-manager build
+  # since 2026-12-16, same infra-controller pin (2fdd89168) as the rest of
+  # the stack.
+  #   digest: sha256:2d5bbc18a93d2c7f42465bf140f3d7c01311ed197cc504316405139a7cd2330a
   image:
     name: infra-controller-rest-site-manager
   replicaCount: 1

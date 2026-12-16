@@ -7,13 +7,6 @@ resources:
   - all.yaml
 
 patches:
-  # TEMPORARY: bridge site-manager to the quay.io/alosadag build until Konflux
-  # gains the pipeline (chart composes <tenant>/<name>:<tag> with no per-chart
-  # repository override). See the patch header for removal criteria.
-  - path: patches/fix-sitemgr-image.yaml
-    target:
-      kind: Deployment
-      name: nico-rest-site-manager
   # Remove hardcoded runAsUser/fsGroup on all REST Deployments for OpenShift SCC
   # (the migration Job securityContext is now values-driven: see
   # nico-rest-db.podSecurityContext in helm/values/nico-rest.yaml)
