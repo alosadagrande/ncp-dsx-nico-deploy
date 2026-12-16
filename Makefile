@@ -7,6 +7,7 @@
 .PHONY: deploy-prereqs deploy-cloud-infra deploy-cloud
 .PHONY: deploy-site-infra vault-init vault-admin-cert ensure-ssh-host-key deploy-site deploy-site-agent deploy-flow flow-agent
 .PHONY: deploy-all-cloud patch-keycloak-route bootstrap-org deploy-all-site status undeploy
+.PHONY: pre-upgrade backup-upgrade backup-pgbackrest upgrade-apps post-upgrade
 .PHONY: reset-dpu-endpoint
 
 # Upstream source repo (git submodule, read-only)
@@ -780,6 +781,109 @@ reset-dpu-endpoint:
 	       exploration_requested = true \
 	   WHERE address = '$(BMC_IP)';" 2>&1
 	@echo "Done — site-explorer will re-run preingestion for $(BMC_IP) within ~2 minutes."
+
+# =============================================================================
+# Upgrade
+# =============================================================================
+# Upgrades are forward-only (no downgrade support once migrations run): run
+# `make pre-upgrade backup-upgrade` first, keep the operator watching between
+# phases, and use the logical dumps as the recovery point of last resort.
+# =============================================================================
+
+BACKUP_DIR ?= backups/upgrade-$(shell date +%Y%m%d-%H%M%S)
+UPGRADE_NAMESPACES := nico-system nico-rest flow temporal vault
+SITE_DBS ?= nico flow nico_site2
+CLOUD_DBS ?= nico temporal temporal_visibility keycloak
+
+# pre-upgrade: sanity gates — aborts on unhealthy pods or missing releases.
+pre-upgrade:
+	@echo "=== Pre-upgrade sanity ===" && \
+	oc whoami >/dev/null 2>&1 || { echo "ERROR: oc not logged in"; exit 1; }; \
+	for ns in $(UPGRADE_NAMESPACES); do \
+		bad=$$(oc get pods -n $$ns --no-headers 2>/dev/null | grep -vE "Running|Completed" | wc -l); \
+		if [ "$$bad" != "0" ]; then \
+			echo "ERROR: $$bad unhealthy pod(s) in $$ns — resolve before upgrading:"; \
+			oc get pods -n $$ns --no-headers | grep -vE "Running|Completed"; exit 1; \
+		fi; \
+	done && \
+	echo "✓ all namespaces healthy"
+
+# backup-upgrade: vault unseal keys, VIP baseline, and logical dumps of both
+# PostgreSQL clusters. Restoring means recreating from SQL — expect downtime
+# proportional to size. For a faster physical restore also run
+# `make backup-pgbackrest` (needs the manual-backup stanza this repo patches in).
+backup-upgrade:
+	@mkdir -p $(BACKUP_DIR) && umask 077 && \
+	echo "=== Backing up to $(BACKUP_DIR) ===" && \
+	oc get secret vault-unseal-secret -n nico-system -o json > $(BACKUP_DIR)/vault-unseal-secret.json && \
+	echo "✓ vault unseal keys (contains the root token — keep offline, delete local copy after storing)" && \
+	oc get svc -A -o jsonpath='{range .items[?(@.spec.type=="LoadBalancer")]}{.metadata.namespace}{"/"}{.metadata.name}{" "}{.status.loadBalancer.ingress[0].ip}{"\n"}{end}' > $(BACKUP_DIR)/pre-vips.txt && \
+	echo "✓ VIP baseline" && \
+	_NICO_PASS=$$(oc get secret nico-site-pg-pguser-nico -n nico-system -o jsonpath='{.data.password}' | base64 -d) && \
+	_SITE_PG_POD=$$(oc get pods -n nico-system -l postgres-operator.crunchydata.com/role=master -o jsonpath='{.items[0].metadata.name}') && \
+	for db in $(SITE_DBS); do \
+		oc exec $$_SITE_PG_POD -n nico-system -c database -- \
+			env PGPASSWORD="$$_NICO_PASS" pg_dump -U nico -d $$db -h 127.0.0.1 > $(BACKUP_DIR)/site-$$db.sql \
+			&& echo "✓ site/$$db" || echo "⚠ site/$$db FAILED (does it exist?)"; \
+	done && \
+	_CLOUD_PASS=$$(oc get secret nico-cloud-pg-pguser-nico -n nico-rest -o jsonpath='{.data.password}' | base64 -d) && \
+	_CLOUD_PG_POD=$$(oc get pods -n nico-rest -l postgres-operator.crunchydata.com/role=master -o jsonpath='{.items[0].metadata.name}') && \
+	for db in $(CLOUD_DBS); do \
+		oc exec $$_CLOUD_PG_POD -n nico-rest -c database -- \
+			env PGPASSWORD="$$_CLOUD_PASS" pg_dump -U nico -d $$db -h 127.0.0.1 > $(BACKUP_DIR)/cloud-$$db.sql \
+			&& echo "✓ cloud/$$db" || echo "⚠ cloud/$$db FAILED (does it exist?)"; \
+	done && \
+	ls -la $(BACKUP_DIR)/ && \
+	echo "" && echo "Backups complete. Now run: make upgrade-apps"
+
+# backup-pgbackrest: trigger a physical full backup of the site PG cluster.
+# Requires spec.backups.pgbackrest.manual (repoName: repo1) — applied
+# idempotently here — and the trigger annotation only works when that stanza
+# exists (PGO 5.8 silently ignores it otherwise).
+backup-pgbackrest:
+	@oc patch postgrescluster nico-site-pg -n nico-system --type=merge \
+		-p '{"spec":{"backups":{"pgbackrest":{"manual":{"repoName":"repo1","options":["--type=full"]}}}}}' && \
+	oc annotate postgrescluster nico-site-pg -n nico-system \
+		postgres-operator.crunchydata.com/pgbackrest-backup="$(shell date +%s)" --overwrite && \
+	echo "Watching for the backup job (Ctrl-C once Complete):" && \
+	oc get jobs -n nico-system -w
+
+# upgrade-apps: the four application releases in dependency order, close in
+# time (mixed versions across the Temporal proxy chain fail as silent
+# workflow timeouts). Infra releases (Crunchy, Vault, Keycloak, Temporal) are
+# NOT touched — they are owned by deploy-site-infra / deploy-cloud-infra and
+# unaffected by vendor pin moves.
+#
+# NOTE: the site-agent step is `flow-agent`, NOT `deploy-site-agent` — helm
+# upgrade drops --set values that are not re-specified, and only flow-agent
+# re-specifies FLOW_GRPC_ENABLED=true (dropping it breaks every /tray call
+# with "unable to find workflow type: InvokeFlowGRPC").
+upgrade-apps: pre-upgrade
+	$(MAKE) deploy-site
+	$(MAKE) deploy-cloud
+	$(MAKE) deploy-flow
+	$(MAKE) flow-agent
+	@echo "" && echo "✅ Upgrade deployed — run: make post-upgrade"
+
+# post-upgrade: cluster-side verification battery. API-level checks (tray
+# list, validation, NSG) need a fresh $TOKEN — see utils/keycloak_token_gen.sh.
+post-upgrade:
+	@echo "=== Post-upgrade verification ===" && \
+	unhealthy=0; \
+	for ns in $(UPGRADE_NAMESPACES); do \
+		bad=$$(oc get pods -n $$ns --no-headers 2>/dev/null | grep -vE "Running|Completed" | wc -l); \
+		if [ "$$bad" != "0" ]; then echo "⚠ $$ns: $$bad unhealthy"; unhealthy=1; oc get pods -n $$ns --no-headers | grep -vE "Running|Completed"; fi; \
+	done; \
+	[ "$$unhealthy" = "0" ] && echo "✓ all namespaces healthy" || echo "⚠ resolve unhealthy pods before proceeding"; \
+	oc logs -n nico-system nico-rest-site-agent-0 --tail=200 2>/dev/null | grep -q "Successfully registered InvokeFlowGRPC workflow and activity" \
+		&& echo "✓ site-agent: InvokeFlowGRPC registered" \
+		|| echo "⚠ site-agent: InvokeFlowGRPC NOT in recent logs — check oc logs -f nico-rest-site-agent-0 -n nico-system"; \
+	oc get images -o name >/dev/null 2>&1; \
+	echo "" && echo "Manual checks (need \$\$TOKEN from utils/keycloak_token_gen.sh):" && \
+	echo "  curl -sk -H \"Authorization: Bearer \$\$TOKEN\" \"\$\$API_URL/v2/org/ncx/nico/machine?siteId=\$\$SITE1\" | jq '. | length'" && \
+	echo "  curl -sk -H \"Authorization: Bearer \$\$TOKEN\" \"\$\$API_URL/v2/org/ncx/nico/tray?siteId=\$\$SITE1\" | jq '. | length'" && \
+	echo "  curl -sk -H \"Authorization: Bearer \$\$TOKEN\" \"\$\$API_URL/v2/org/ncx/nico/tray/validation?siteId=\$\$SITE1\" | jq '.matchCount'" && \
+	echo "and diff VIPs against the baseline in $(BACKUP_DIR)/pre-vips.txt"
 
 undeploy:
 	bash cleanup.sh
