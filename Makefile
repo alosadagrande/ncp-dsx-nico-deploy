@@ -77,7 +77,17 @@ SITE_KUSTOMIZE := $(CURDIR)/helm/kustomize/nico-core
 
 # Generate Keycloak client secret once per make session
 # Same secret used across all targets in a single make invocation
+# Read the existing keycloak-client-secret from the cluster so upgrades do
+# NOT rotate it (the chart template writes the value unconditionally, and
+# rotating it breaks the nico-rest-api ↔ Keycloak ncx-service client-credentials
+# pairing). Fall back to a fresh random value only on first install, when the
+# Secret does not exist yet. Keycloak holds the canonical ncx-service secret;
+# if the two ever diverge, seed this from the Keycloak admin API before deploying.
+KEYCLOAK_CLIENT_SECRET := $(shell oc get secret keycloak-client-secret -n nico-rest \
+	-o jsonpath='{.data.keycloak-client-secret}' 2>/dev/null | base64 -d)
+ifeq ($(strip $(KEYCLOAK_CLIENT_SECRET)),)
 KEYCLOAK_CLIENT_SECRET := $(shell openssl rand -base64 32)
+endif
 
 # =============================================================================
 # Prerequisites
