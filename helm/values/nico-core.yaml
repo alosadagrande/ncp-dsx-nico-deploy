@@ -174,6 +174,24 @@ nico-hardware-health:
   enabled: true
 nico-pxe:
   enabled: true
+  # OpenShift restricted-v2 SCC (the pin's chart docs spell this out):
+  #  - fixPermissions (default true) appends a ROOT init container with
+  #    CHOWN/FOWNER/DAC_OVERRIDE caps to chgrp the boot artifacts to 10001 —
+  #    restricted-v2 rejects the pod outright. With fsGroup null the SCC
+  #    assigns a group and the emptyDir files copied by the init containers
+  #    are group-readable by the serving container, so the root chgrp pass is
+  #    unnecessary on OpenShift.
+  #  - fsGroup/runAsUser/runAsGroup 10001 fall outside the namespace range;
+  #    null them so the SCC assigns them.
+  bootArtifacts:
+    fixPermissions: false
+  podSecurityContext:
+    runAsNonRoot: true
+    fsGroup: null
+  containerSecurityContext:
+    runAsNonRoot: true
+    runAsUser: null
+    runAsGroup: null
   # Same as nico-api.legacyAlias above — forge-system namespace we don't own.
   legacyAlias:
     enabled: false
