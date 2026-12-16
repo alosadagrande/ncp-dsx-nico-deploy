@@ -12,7 +12,7 @@ global:
     # dsx-ai-factory commit e25482121 (2026-12-08). The tag is MOVING — the
     # digest below is what this upgrade was validated against; record any
     # re-pull. Charts and binaries now come from the same commit.
-    #   digest: sha256:80179da7d6471656e43da5c3bb7e8e15721ac141b44689e7fb466876da118168
+    #   digest: sha256:b7ddc2f58f0d0b18d4c0c7ded6327ba0021fcca9022c1955e232e7a015b64ba9
     repository: quay.io/redhat-user-workloads/dsx-ai-factory-tenant/infra-controller-core
     tag: "main"
     pullPolicy: IfNotPresent
