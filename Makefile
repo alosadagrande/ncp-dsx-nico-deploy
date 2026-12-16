@@ -854,17 +854,19 @@ backup-pgbackrest:
 
 # upgrade-apps: the four application releases in dependency order, close in
 # time (mixed versions across the Temporal proxy chain fail as silent
-# workflow timeouts). Infra releases (Crunchy, Vault, Keycloak, Temporal) are
-# NOT touched — they are owned by deploy-site-infra / deploy-cloud-infra and
-# unaffected by vendor pin moves.
+# workflow timeouts). Cloud before site: the cloud owns the workflow
+# definitions and the site registration (see README steps 1-3 vs 4-7).
+# Infra releases (Crunchy, Vault, Keycloak, Temporal) are NOT touched —
+# they are owned by deploy-site-infra / deploy-cloud-infra and unaffected
+# by vendor pin moves.
 #
 # NOTE: the site-agent step is `flow-agent`, NOT `deploy-site-agent` — helm
 # upgrade drops --set values that are not re-specified, and only flow-agent
 # re-specifies FLOW_GRPC_ENABLED=true (dropping it breaks every /tray call
 # with "unable to find workflow type: InvokeFlowGRPC").
 upgrade-apps: pre-upgrade
-	$(MAKE) deploy-site
 	$(MAKE) deploy-cloud
+	$(MAKE) deploy-site
 	$(MAKE) deploy-flow
 	$(MAKE) flow-agent
 	@echo "" && echo "✅ Upgrade deployed — run: make post-upgrade"
