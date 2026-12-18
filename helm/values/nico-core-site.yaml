@@ -96,7 +96,10 @@ nico-api:
 
       [pools.vpc-vni]
       type = "integer"
-      ranges = [{ start = "200000", end = "240000" }]
+      ranges = [
+        { start = "200000", end = "240000", auto_assign = true },
+        { start = "240001", end = "260000", auto_assign = false },
+      ]
 
       [pools.external-vpc-vni]
       type = "integer"
